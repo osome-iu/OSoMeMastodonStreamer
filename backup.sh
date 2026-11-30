@@ -205,9 +205,6 @@ if [ -d "$input_directory" ]; then
     remove_directory "$input_directory"
     rm -f "$tar_file"
 
-    # Only remove original directory after ALL backups succeed
-    remove_directory "$input_directory"
-
 else
     log_message "Error: Data directory for $yesterday not found. ${input_directory}"
     send_email "Backup Script Failure" "Error: Data directory for $yesterday not found. ${input_directory}"
