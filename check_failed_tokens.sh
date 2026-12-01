@@ -9,7 +9,6 @@ base_folder=$(read_config '.base_folder')
 base_folder=$(echo "$base_folder" | sed 's/^"//' | sed 's/"$//')
 TO=$(read_config '.backup_email')
 TO=$(echo "$TO" | sed 's/^"//' | sed 's/"$//')
-SUBJECT="Mastodon Streamer Lite - Failed Tokens: "
 
 # Define file paths
 log_folder=$(read_config '.log_folder')
@@ -26,19 +25,24 @@ formatted_errors_file="${log_folder}/formatted_errors.txt"
 failure_counter_file="${log_folder}/failure_counters.txt"
 touch "$failure_counter_file"
 
-# Execute the command
+# Servers that sent a heartbeat
 grep -F "Received heartbeat" "$log_file" \
   | sed -n 's/.*DEBUG:\([^ ]*\) - Received heartbeat\..*/\1/p' \
   | sort -u > "$heartbeat_file"
 
+# All error lines
 grep "ERROR" "$log_file" \
   | grep -vF "Failed to load server configuration from Google Sheet" \
   | sed 's/^[^:]*:ERROR: //' \
   | awk '{ $1=$2=""; sub(/^  */, ""); print "ERROR: " $0 }' \
-  | sort \
-  | uniq > "$error_file"
+  | sort -u > "$error_file"
 
-comm -23 "$error_file" "$heartbeat_file" | sed 's/https:\/\///g' > "$servers_with_errors_no_heartbeat_file"
+# Drop error lines that mention a server which also sent a heartbeat
+if [[ -s "$heartbeat_file" ]]; then
+    grep -vFf "$heartbeat_file" "$error_file" > "$servers_with_errors_no_heartbeat_file"
+else
+    cp "$error_file" "$servers_with_errors_no_heartbeat_file"
+fi
 
 # Set the path to your data directory
 data_directory="$base_folder"
@@ -47,46 +51,63 @@ year=$(date +%Y)
 month=$(date +%m)
 today_directory="$data_directory/$year-$month/$today"
 
-ls "$today_directory" | sed "s/_${today}\.json//" > "$existing_servers_file"
+# Servers that already produced data today
+ls "$today_directory" 2>/dev/null | sed "s/_${today}\.json//" > "$existing_servers_file"
 
-# Step 2: Filter the servers_with_errors_no_heartbeat.txt file
-grep -vFf "$existing_servers_file" "$servers_with_errors_no_heartbeat_file" > "$filtered_servers_file"
+# Filter out servers that already have data today
+if [[ -s "$existing_servers_file" ]]; then
+    grep -vFf "$existing_servers_file" "$servers_with_errors_no_heartbeat_file" > "$filtered_servers_file"
+else
+    cp "$servers_with_errors_no_heartbeat_file" "$filtered_servers_file"
+fi
 
-# Format the output
-awk -F' from |: Could not connect to streaming server: ' '{print $2 "\t\t" $3}' "$filtered_servers_file" > "$formatted_errors_file"
+# Format: server <tab> error
+# server = first https://host in the line (scheme removed)
+# error  = text after "streaming server: " if present, otherwise after the last ": "
+while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+
+    if [[ "$line" == *"streaming server: "* ]]; then
+        err="${line##*streaming server: }"
+    else
+        err="${line##*: }"
+    fi
+
+    server=$(echo "$line" | grep -oE 'https?://[A-Za-z0-9._-]+' | head -n1 | sed 's#^https\?://##')
+    if [[ -z "$server" ]]; then
+        # No hostname in the line: key by error text so it is visible, not blank
+        server="UNKNOWN_$(echo "$err" | tr -c 'A-Za-z0-9\n' '_')"
+    fi
+
+    printf '%s\t%s\n' "$server" "$err"
+done < "$filtered_servers_file" | sort -u > "$formatted_errors_file"
 
 # Display the formatted results
 cat "$formatted_errors_file"
 
-
-# Update the failure counters
+# ---------------- Failure counters ----------------
 declare -A counters
 
 # Load existing counters
 while read -r server count; do
-    [[ -n "$server" ]] && counters["$server"]=$count
+    [[ -n "$server" && -n "$count" ]] && counters["$server"]=$count
 done < "$failure_counter_file"
 
-# Read today's failing servers
+# Today's failing servers (unique, so each server counts once per day)
 today_failing=()
-while read -r line; do
-    server=$(echo "$line" | awk '{print $1}')
+while read -r server; do
     [[ -n "$server" ]] && today_failing+=("$server")
-done < "$formatted_errors_file"
+done < <(awk -F'\t' 'NF && $1 != "" {print $1}' "$formatted_errors_file" | sort -u)
 
 # Increment counters for today's failures
 for server in "${today_failing[@]}"; do
-    if [[ -n "${counters[$server]}" ]]; then
-        counters["$server"]=$(( counters["$server"] + 1 ))
-    else
-        counters["$server"]=1
-    fi
+    counters["$server"]=$(( ${counters["$server"]:-0} + 1 ))
 done
 
 # Reset counters for servers that recovered
 for server in "${!counters[@]}"; do
-    if ! printf '%s\n' "${today_failing[@]}" | grep -q "^$server$"; then
-        unset counters["$server"]
+    if ! printf '%s\n' "${today_failing[@]}" | grep -qxF "$server"; then
+        unset 'counters[$server]'
     fi
 done
 
@@ -96,7 +117,7 @@ for server in "${!counters[@]}"; do
     echo "$server ${counters[$server]}" >> "$failure_counter_file"
 done
 
-# Send the email alert only if failing for 7+ days
+# ---------------- Email alert (7+ days) ----------------
 alert_needed=false
 alert_file="${log_folder}/servers_failing_7_days.txt"
 email_body="${log_folder}/email_body.txt"
@@ -104,20 +125,27 @@ email_body="${log_folder}/email_body.txt"
 : > "$alert_file"
 
 for server in "${!counters[@]}"; do
-    if (( counters["$server"] >= 7 )); then
+    days=${counters[$server]}
+    if (( days >= 7 )); then
         alert_needed=true
-        grep "^$server" "$formatted_errors_file" >> "$alert_file"
+        awk -F'\t' -v s="$server" -v d="$days" \
+            '$1 == s { printf "%s\t%s days\t%s\n", $1, d, $2 }' \
+            "$formatted_errors_file" >> "$alert_file"
     fi
 done
 
 if $alert_needed; then
-    echo "Servers failing for 7+ days" > "$email_body"
-    echo "" >> "$email_body"
-    cat "$alert_file" >> "$email_body"
+    {
+        echo "Servers failing for 7+ days"
+        echo ""
+        printf "%s\t%s\t%s\n" "SERVER" "DAYS" "ERROR"
+        sort -u "$alert_file"
+    } > "$email_body"
 
     echo "Sending email: servers failing for 7+ days..."
     mailx -s "Servers failing for 7+ days" "$TO" < "$email_body"
 fi
 
 # Remove temporary files
-rm "$heartbeat_file" "$error_file" "$servers_with_errors_no_heartbeat_file" "$existing_servers_file" "$filtered_servers_file" "$formatted_errors_file"
+rm -f "$heartbeat_file" "$error_file" "$servers_with_errors_no_heartbeat_file" \
+      "$existing_servers_file" "$filtered_servers_file" "$formatted_errors_file"
